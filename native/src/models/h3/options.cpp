@@ -871,6 +871,7 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .device = o.device,
       .spill_dir = o.spill_dir,
       .prompt_dir = refmod_only ? std::filesystem::path{} : (parse::default_cache_dir() / "prompts"),
+      .is_oneshot = o.is_oneshot,
   };
 }
 
@@ -912,6 +913,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_spill_dir && !common.spill_dir.empty()) opts.spill_dir = common.spill_dir;
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
+  if (common.is_oneshot) opts.is_oneshot = true;
   return opts;
 }
 

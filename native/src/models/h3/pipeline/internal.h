@@ -102,7 +102,7 @@ void encode_canvas(const model::Options& opts, model::Model& model, engine::Code
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded);
 
 enum class WeightAction : std::uint8_t { keep, rebranch, reload_same_device, reload_new_device };
-enum class CodecAction : std::uint8_t { keep, reconfigure_preload, reset };
+enum class CodecAction : std::uint8_t { keep, reconfigure_retention, reset };
 
 struct ConfigurePlan {
   bool first_configure = false, had_prev_branches = false;

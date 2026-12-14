@@ -714,7 +714,7 @@ class H3Pipeline final : public engine::Pipeline {
       st.has_aux_stages = true;
       st.preload_requested = options_.is_preload_codecs;
       st.aux_tier = os::HostTier::disk;
-      st.degraded_reason = options_.is_preload_codecs ? "" : "preload_disabled";
+      st.degraded_reason = (options_.is_preload_codecs || options_.is_oneshot) ? "" : "preload_disabled";
     }
     st.host_resident_bytes += model_.heap.host_shadow_bytes() + model_.branch_heap.host_shadow_bytes() +
                               (model_.refiner_pinned ? model_.refiner_pinned->size() : 0) +
@@ -784,17 +784,16 @@ class H3Pipeline final : public engine::Pipeline {
     return vram::sat_sub(dit_est, vram_avail);
   }
 
-  engine::CodecPaths codec_paths_for(const model::Options& opts, bool preload) const {
+  engine::CodecPaths codec_paths_for(const model::Options& opts) const {
     engine::CodecPaths paths = model::make_codec_paths(opts);
-    paths.is_preload_codecs = preload;
     paths.peer_host_need_bytes = dit_peer_host_need(opts);
     return paths;
   }
 
   engine::Codecs& ensure_codecs(cudaStream_t stream = nullptr) {
     if (!codecs_) {
-      const engine::CodecPaths paths = codec_paths_for(options_, options_.is_preload_codecs);
-      if (options_.is_preload_codecs && stream && engine::Codecs::host_fits_codecs(paths))
+      const engine::CodecPaths paths = codec_paths_for(options_);
+      if (options_.is_preload_codecs && !options_.is_oneshot && stream && engine::Codecs::host_fits_codecs(paths))
         models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream,
                                 engine::k_codec_preload_vram_bytes, std::size_t(512) << 20, "preload_codecs");
       codecs_ = std::make_unique<engine::Codecs>(paths);
@@ -867,16 +866,17 @@ class H3Pipeline final : public engine::Pipeline {
     const model::Options& next = stage.next_options;
     if (plan.codecs == CodecAction::reset) codecs_.reset();
     const bool preload = next.is_preload_codecs;
-    const engine::CodecPaths paths = codec_paths_for(next, preload);
-    const bool want_new = preload && (plan.codecs == CodecAction::reset ||
-                                      (plan.codecs == CodecAction::reconfigure_preload && !codecs_) ||
-                                      (plan.codecs == CodecAction::keep && (plan.first_configure || (plan.reloads_weights() && !codecs_))));
-    if (preload && stream && (want_new || plan.codecs == CodecAction::reconfigure_preload) &&
+    const bool want_preload = preload && !next.is_oneshot;
+    const engine::CodecPaths paths = codec_paths_for(next);
+    const bool want_new = want_preload && (plan.codecs == CodecAction::reset ||
+                                           (plan.codecs == CodecAction::reconfigure_retention && !codecs_) ||
+                                           (plan.codecs == CodecAction::keep && (plan.first_configure || (plan.reloads_weights() && !codecs_))));
+    if (want_preload && stream && (want_new || plan.codecs == CodecAction::reconfigure_retention) &&
         engine::Codecs::host_fits_codecs(paths))
       models::h3::ensure_vram(model_, next.device, next.vram_budget_bytes, stream,
                               engine::k_codec_preload_vram_bytes, std::size_t(512) << 20, "preload_codecs");
-    if (plan.codecs == CodecAction::reconfigure_preload && codecs_)
-      codecs_->configure(next.vram_budget_bytes, preload, paths.peer_host_need_bytes);
+    if (plan.codecs == CodecAction::reconfigure_retention && codecs_)
+      codecs_->configure(next.vram_budget_bytes, preload, paths.peer_host_need_bytes, next.is_oneshot);
     else if (want_new)
       stage.next_codecs = std::make_unique<engine::Codecs>(paths);
     else if (codecs_)
@@ -1268,8 +1268,9 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
                      !(effective_attention(normalized) == effective_attention(cur_opts));
   if (cur.configured && (plan.weights == WeightAction::reload_new_device || !same_codecs(normalized, cur_opts)))
     plan.codecs = CodecAction::reset;
-  else if (cur.configured && normalized.is_preload_codecs != cur_opts.is_preload_codecs)
-    plan.codecs = CodecAction::reconfigure_preload;
+  else if (cur.configured && (normalized.is_preload_codecs != cur_opts.is_preload_codecs ||
+                              normalized.is_oneshot != cur_opts.is_oneshot))
+    plan.codecs = CodecAction::reconfigure_retention;
   const bool ref_lora_changed =
       cur.configured && (normalized.codec_opsd.is_enabled != cur_opts.codec_opsd.is_enabled ||
                          normalized.codec_opsd.lora != cur_opts.codec_opsd.lora ||
