@@ -913,7 +913,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_spill_dir && !common.spill_dir.empty()) opts.spill_dir = common.spill_dir;
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
-  if (common.is_oneshot) opts.is_oneshot = true;
+  opts.is_oneshot = common.is_oneshot;
   return opts;
 }
 

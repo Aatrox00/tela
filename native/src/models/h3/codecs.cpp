@@ -323,12 +323,14 @@ struct Codecs::Impl {
     return prompt_stream;
   }
 
-  vram::CodecRetain eval_retention_for(bool preload, bool oneshot, std::size_t budget, std::size_t peer,
-                                       bool commit_status) const noexcept {
-    if (oneshot) {
-      if (commit_status) degraded_reason.store("", std::memory_order_release);
-      return vram::eval_codec_retention(0, {}, 0, preload, true);
-    }
+  struct RetentionEval {
+    vram::CodecRetain retain = vram::CodecRetain::keep;
+    std::size_t extra_ram = 0;
+    os::HostBudget budget{};
+  };
+
+  RetentionEval probe_retention(bool preload, bool oneshot, std::size_t budget, std::size_t peer) const noexcept {
+    if (oneshot) return {.retain = vram::CodecRetain::oneshot};
     bool warm = false;
     std::size_t text_owned_ram = 0;
     {
@@ -343,32 +345,42 @@ struct Codecs::Impl {
       b.avail_bytes = vram::sat_add(b.avail_bytes, k_hyst);
     }
     const std::size_t usable_vram = preload ? 0 : vram::usable_bytes_or_fallback(device, 0, budget);
-    const vram::CodecRetain retain = vram::eval_codec_retention(extra_ram, b, usable_vram, preload, false);
-    if (!commit_status) return retain;
-    if (retain == vram::CodecRetain::keep) {
-      degraded_reason.store("", std::memory_order_release);
-      logged_degraded.store(false, std::memory_order_release);
-    } else if (retain == vram::CodecRetain::vram_tight) {
-      degraded_reason.store("vram_tight", std::memory_order_release);
-    } else {
-      degraded_reason.store("host_ram_insufficient", std::memory_order_release);
-      if (preload && !logged_degraded.exchange(true, std::memory_order_acq_rel)) {
-        log("codecs",
-            std::format("preload_codecs degraded to disk (reason=host_ram_insufficient need_gib={:.2f} avail_gib={:.2f} "
-                        "total_gib={:.2f})",
-                        double(extra_ram) / double(std::size_t(1) << 30),
-                        double(b.avail_bytes) / double(std::size_t(1) << 30),
-                        double(b.total_bytes) / double(std::size_t(1) << 30)));
-      }
+    return {vram::eval_codec_retention(extra_ram, b, usable_vram, preload, false), extra_ram, b};
+  }
+
+  void commit_retention_status(const RetentionEval& ev, bool preload) const noexcept {
+    switch (ev.retain) {
+      case vram::CodecRetain::keep:
+        degraded_reason.store("", std::memory_order_release);
+        logged_degraded.store(false, std::memory_order_release);
+        break;
+      case vram::CodecRetain::oneshot:
+        degraded_reason.store("", std::memory_order_release);
+        break;
+      case vram::CodecRetain::vram_tight:
+        degraded_reason.store("vram_tight", std::memory_order_release);
+        break;
+      case vram::CodecRetain::host_ram_insufficient:
+        degraded_reason.store("host_ram_insufficient", std::memory_order_release);
+        if (preload && !logged_degraded.exchange(true, std::memory_order_acq_rel)) {
+          log("codecs",
+              std::format("preload_codecs degraded to disk (reason=host_ram_insufficient need_gib={:.2f} avail_gib={:.2f} "
+                          "total_gib={:.2f})",
+                          double(ev.extra_ram) / double(std::size_t(1) << 30),
+                          double(ev.budget.avail_bytes) / double(std::size_t(1) << 30),
+                          double(ev.budget.total_bytes) / double(std::size_t(1) << 30)));
+        }
+        break;
     }
-    return retain;
   }
 
   vram::CodecRetain eval_retention() const noexcept {
-    return eval_retention_for(is_preload_codecs.load(std::memory_order_acquire),
-                              is_oneshot.load(std::memory_order_acquire),
-                              vram_budget.load(std::memory_order_acquire),
-                              peer_host_need.load(std::memory_order_acquire), true);
+    const bool preload = is_preload_codecs.load(std::memory_order_acquire);
+    const RetentionEval ev =
+        probe_retention(preload, is_oneshot.load(std::memory_order_acquire),
+                        vram_budget.load(std::memory_order_acquire), peer_host_need.load(std::memory_order_acquire));
+    commit_retention_status(ev, preload);
+    return ev.retain;
   }
 
   bool can_preload() const noexcept {
@@ -491,11 +503,46 @@ struct Codecs::Impl {
     if (text) text_encoder::release_scratch(*text);
   }
 
+  struct StagedCodecs {
+    std::unique_ptr<text_encoder::Encoder, text_encoder::Close> text;
+    std::unique_ptr<vae::Encoder> video_enc;
+    std::unique_ptr<vae::Decoder> video_dec;
+    std::unique_ptr<audio_vae::HostModel> audio;
+  };
+
+  StagedCodecs stage_preload(std::size_t budget, std::size_t peer) const {
+    bool has_text = false, has_venc = false, has_vdec = false, has_audio = false;
+    {
+      std::lock_guard<std::mutex> lock(state_mu);
+      has_text = (text != nullptr);
+      has_venc = (video_enc != nullptr);
+      has_vdec = (video_dec != nullptr);
+      has_audio = (audio != nullptr);
+    }
+    auto exists = [](const fs::path& p) noexcept {
+      std::error_code ec;
+      return !p.empty() && fs::exists(p, ec) && !ec;
+    };
+    StagedCodecs s;
+    if (!has_text) s.text = open_text(budget, peer, true);
+    if (!has_venc && exists(paths.video_vae)) s.video_enc = load_video_enc(budget);
+    if (!has_vdec && exists(paths.video_vae_decode)) s.video_dec = load_video_dec(budget);
+    if (!has_audio && exists(paths.audio_vae)) s.audio = load_audio();
+    return s;
+  }
+
+  void commit_staged(StagedCodecs& s) noexcept {
+    if (s.text && !text) text = std::move(s.text);
+    if (s.video_enc && !video_enc) video_enc = std::move(s.video_enc);
+    if (s.video_dec && !video_dec) video_dec = std::move(s.video_dec);
+    if (s.audio && !audio) audio = std::move(s.audio);
+  }
+
   void preload_all() {
-    ensure_text();
-    if (!paths.video_vae.empty() && fs::exists(paths.video_vae)) ensure_video_enc();
-    if (!paths.video_vae_decode.empty() && fs::exists(paths.video_vae_decode)) ensure_video_dec();
-    if (!paths.audio_vae.empty() && fs::exists(paths.audio_vae)) ensure_audio();
+    StagedCodecs staged = stage_preload(vram_budget.load(std::memory_order_acquire),
+                                        peer_host_need.load(std::memory_order_acquire));
+    std::lock_guard<std::mutex> lock(state_mu);
+    commit_staged(staged);
   }
 
   template <class RunLive>
@@ -528,26 +575,9 @@ struct Codecs::Impl {
 
   void apply_budget(std::size_t budget, bool preload, std::size_t peer_need, bool oneshot) {
     cancel_and_drain();
-    const bool will_preload =
-        preload && !oneshot && eval_retention_for(preload, oneshot, budget, peer_need, false) == vram::CodecRetain::keep;
-    std::unique_ptr<text_encoder::Encoder, text_encoder::Close> next_text;
-    std::unique_ptr<vae::Encoder> next_video_enc;
-    std::unique_ptr<vae::Decoder> next_video_dec;
-    std::unique_ptr<audio_vae::HostModel> next_audio;
-    if (will_preload) {
-      bool need_text = false, need_venc = false, need_vdec = false, need_audio = false;
-      {
-        std::lock_guard<std::mutex> lock(state_mu);
-        need_text = !text;
-        need_venc = !video_enc && !paths.video_vae.empty() && fs::exists(paths.video_vae);
-        need_vdec = !video_dec && !paths.video_vae_decode.empty() && fs::exists(paths.video_vae_decode);
-        need_audio = !audio && !paths.audio_vae.empty() && fs::exists(paths.audio_vae);
-      }
-      if (need_text) next_text = open_text(budget, peer_need, true);
-      if (need_venc) next_video_enc = load_video_enc(budget);
-      if (need_vdec) next_video_dec = load_video_dec(budget);
-      if (need_audio) next_audio = load_audio();
-    }
+    const RetentionEval ev = probe_retention(preload, oneshot, budget, peer_need);
+    StagedCodecs staged = (preload && ev.retain == vram::CodecRetain::keep) ? stage_preload(budget, peer_need)
+                                                                            : StagedCodecs{};
     {
       std::lock_guard<std::mutex> lock(state_mu);
       vram_budget.store(budget, std::memory_order_release);
@@ -555,26 +585,22 @@ struct Codecs::Impl {
       is_oneshot.store(oneshot, std::memory_order_release);
       peer_host_need.store(peer_need, std::memory_order_release);
       logged_degraded.store(false, std::memory_order_release);
-      if (next_text && !text) text = std::move(next_text);
-      if (next_video_enc && !video_enc) video_enc = std::move(next_video_enc);
-      if (next_video_dec && !video_dec) video_dec = std::move(next_video_dec);
-      if (next_audio && !audio) audio = std::move(next_audio);
-      if (text) text_encoder::set_vram_budget(*text, budget);
-      if (video_enc) video_enc->set_vram_budget(budget);
-      if (video_dec) video_dec->set_vram_budget(budget);
-      if (image_dec) image_dec->set_vram_budget(budget);
+      commit_staged(staged);
+      if (ev.retain != vram::CodecRetain::keep) {
+        text.reset();
+        video_enc.reset();
+        video_dec.reset();
+        image_dec.reset();
+        audio.reset();
+        audio_dec.reset();
+      } else {
+        if (text) text_encoder::set_vram_budget(*text, budget);
+        if (video_enc) video_enc->set_vram_budget(budget);
+        if (video_dec) video_dec->set_vram_budget(budget);
+        if (image_dec) image_dec->set_vram_budget(budget);
+      }
     }
-    if (will_preload) {
-      degraded_reason.store("", std::memory_order_release);
-    } else if (!can_keep_resident()) {
-      std::lock_guard<std::mutex> lock(state_mu);
-      text.reset();
-      video_enc.reset();
-      video_dec.reset();
-      image_dec.reset();
-      audio.reset();
-      audio_dec.reset();
-    }
+    commit_retention_status(ev, preload);
   }
 };
 

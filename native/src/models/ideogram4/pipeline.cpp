@@ -263,6 +263,8 @@ class Ideogram4Pipeline final : public engine::Pipeline {
     }
 
     if (plan.action == WeightAction::rebudget) {
+      if (text_enc_ && (plan.is_oneshot || plan.vram_budget_bytes < vram_budget_bytes_))
+        text_encoder::release_vram(*text_enc_);
       if (dit_.is_loaded()) dit_.rebudget(plan.vram_budget_bytes, stream);
       if (plan.is_oneshot) {
         text_enc_.reset();
@@ -465,13 +467,26 @@ class Ideogram4Pipeline final : public engine::Pipeline {
         }
         const std::size_t usable_vram = vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_);
         const vram::CodecRetain retain = vram::eval_codec_retention(extra_ram, hb, usable_vram, preload_aux_, false);
-        if (retain != vram::CodecRetain::keep) {
-          text_enc_.reset();
-          ++aux_evictions_;
-          perf::state().record_text_eviction();
-          degraded_reason_ = (retain == vram::CodecRetain::vram_tight) ? "vram_tight" : "host_ram_insufficient";
-        } else {
-          degraded_reason_ = "";
+        switch (retain) {
+          case vram::CodecRetain::keep:
+            degraded_reason_ = "";
+            break;
+          case vram::CodecRetain::oneshot:
+            text_enc_.reset();
+            degraded_reason_ = "";
+            break;
+          case vram::CodecRetain::vram_tight:
+            text_enc_.reset();
+            ++aux_evictions_;
+            perf::state().record_text_eviction();
+            degraded_reason_ = "vram_tight";
+            break;
+          case vram::CodecRetain::host_ram_insufficient:
+            text_enc_.reset();
+            ++aux_evictions_;
+            perf::state().record_text_eviction();
+            degraded_reason_ = "host_ram_insufficient";
+            break;
         }
       }
 

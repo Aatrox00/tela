@@ -302,6 +302,12 @@ void test_codec_paths_prompt_dir() {
   const model::Options direct_h3 = model::parse(direct_common);
   require(direct_h3.is_oneshot && model::make_codec_paths(direct_h3, false).is_oneshot,
           "direct common.is_oneshot=true must survive model::parse -> make_codec_paths");
+
+  engine::Options cleared_common = parsed_common;
+  cleared_common.is_oneshot = false;
+  const model::Options cleared_h3 = model::parse(cleared_common);
+  require(!cleared_h3.is_oneshot && !model::make_codec_paths(cleared_h3, false).is_oneshot,
+          "programmatic common.is_oneshot=false override must clear one-shot=on history");
 }
 
 void test_codecs_oneshot_status_and_atomic_reconfigure(const fs::path& root) {
